@@ -260,13 +260,13 @@ Run the local ADK development interface from the repository root:
 adk web
 ```
 
-Open http://localhost:8000/ and test the agent with synthetic data only. The development interface is not a production employee portal. Prompt instructions are not enforceable authorization or security controls. A successful agent response has not yet been documented.
+Open http://localhost:8000/ and test the agent with synthetic data only. 
 
 ## 6. Elasticsearch — secure banking data infrastructure
 
 ### 6.1 Technology selection
 
-Elasticsearch is the planned retrieval engine for banking logs, incident reports and operational runbooks. It supports full-text BM25 search, vector search and metadata filtering. Hybrid retrieval, embeddings and document-level authorization are planned, not implemented yet.
+Elasticsearch is the planned retrieval engine for banking logs, incident reports and operational runbooks. It supports full-text BM25 search, vector search and metadata filtering. BM25 retrieval has been verified; metadata filtering has been implemented but its test output is pending. Hybrid retrieval, embeddings and document-level authorization remain planned.
 
 ### 6.2 Docker environment and deployment
 
@@ -471,9 +471,9 @@ flowchart TD
     A --> B["Data volume<br/>banking-es-data"]
     A --> C["Configuration and TLS<br/>Certificates and settings"]
     B --> D["Persistent — verified"]
-    C --> E["Persistence pending"]
+    C --> E["Configuration volume: banking-es-config — verified"]
     style D fill:#dcfce7,stroke:#16a34a,color:#14532d
-    style E fill:#fef3c7,stroke:#d97706,color:#78350f
+    style E fill:#dcfce7,stroke:#16a34a,color:#14532d
 ```
 
 Verify the volume mount:
@@ -489,7 +489,7 @@ docker inspect banking-elasticsearch --format '{{json .Mounts}}' | ConvertFrom-J
 | Source | /var/lib/docker/volumes/banking-es-data/_data |
 | Destination | /usr/share/elasticsearch/data |
 
-The data volume has an independent lifecycle and survives container removal if the volume is retained. A volume is not a backup; recovery testing and snapshots remain pending. The configuration and TLS files currently reside inside the container and survive restart but are not yet persistently mounted for recreation.
+The data volume has an independent lifecycle and survives container removal if the volume is retained. A volume is not a backup; recovery testing and snapshots remain pending. The configuration and TLS files were subsequently migrated to the persistent `banking-es-config` volume. Both mounts and cluster health were verified after container recreation; see Section 8.
 
 The following configuration backup commands were proposed; completion has not been confirmed:
 
@@ -535,14 +535,229 @@ Latest verified state supersedes the historical status in Sections 1 and 2 where
 - [x] Elasticsearch Docker deployment and persistent data volume
 - [x] HTTP TLS and CA trust verification with local best-effort revocation
 - [x] Administrator authentication and GREEN cluster health
-- [ ] Secure configuration and certificate persistence, CA key backup and temporary key cleanup
+- [x] Persistent configuration and TLS certificate volume verified
+- [ ] Secure CA key backup and temporary key cleanup
 - [ ] Transport TLS and recovery testing
-- [ ] Synthetic banking data and index mappings
-- [ ] Restricted API keys and private MCP server
-- [ ] Embeddings, hybrid retrieval, re-ranking and evaluation
+- [x] Synthetic banking data, three index mappings and ingestion verified
+- [x] Separate create-only ingestion and read-only retrieval API keys; permitted operations verified
+- [ ] Rotate exposed retrieval key and verify denied operations
+- [ ] Private MCP server
+- [x] Initial BM25 retrieval test passed
+- [x] Metadata filtering implemented (test output pending)
+- [ ] Correlated log generation and explicit chunking
+- [ ] Embedding service execution, vector indexing, hybrid retrieval, re-ranking and evaluation
 - [ ] RBAC/ABAC authorization and negative access tests
 - [ ] ADK multi-agent orchestration, Agent Gateway and governance controls
 - [ ] Audit, observability, human oversight and security testing
 - [ ] GCP deployment and production hardening
 
 The current infrastructure is a local development foundation, not a production banking system. Only synthetic banking data should be used. No personal names, credentials, billing identifiers or private keys belong in this repository.
+
+
+## 8. Persistent Elasticsearch configuration
+
+The original container was stopped and retained as `banking-elasticsearch-old`. Its configuration was copied into a dedicated named volume using a temporary migration container. The replacement container uses the original data volume and the new configuration volume.
+
+| Volume | Mount destination | Status |
+|---|---|---|
+| `banking-es-data` | `/usr/share/elasticsearch/data` | Verified |
+| `banking-es-config` | `/usr/share/elasticsearch/config` | Verified |
+
+```powershell
+docker inspect banking-elasticsearch --format '{{json .Mounts}}' | ConvertFrom-Json | Format-Table Type, Name, Destination -AutoSize
+```
+
+HTTPS authentication, GREEN cluster health and the unchanged cluster UUID were verified after recreation. The current container uses a 60-second stop timeout and disables security autoconfiguration because TLS is manually configured. Never start the old and new containers simultaneously against the same data volume. Named volumes are not backups. Secure CA-key storage, temporary archive cleanup, transport TLS and recovery testing remain pending.
+
+## 9. Database identities and separation of duties
+
+The ingestion pipeline and retrieval backend use separate Elasticsearch API keys. The `elastic` superuser is reserved for administration, including index mapping and API-key management.
+
+| Identity | Privilege | Scope |
+|---|---|---|
+| `elastic` | Administrative | Cluster administration only |
+| `banking-ingestion` | `create_doc` | Three banking indices |
+| `banking-retrieval` | `read` | Three banking indices |
+
+Both service keys were configured with a 30-day expiration and no cluster privileges. The ingestion key successfully created documents; the retrieval key successfully searched all three indices. Negative permission tests remain pending. The retrieval key was inadvertently exposed during testing; revocation and replacement are required and completion has not been confirmed. No key material is included here.
+
+### 9.1 API-key creation procedure
+
+Run from PowerShell as an administrator, once for each required identity. Use `create_doc` for ingestion and `read` for retrieval. The example creates the retrieval identity; do not create unnecessary duplicate keys.
+
+```powershell
+$body = @'
+{
+  "name": "banking-retrieval",
+  "expiration": "30d",
+  "role_descriptors": {
+    "banking_retrieval_role": {
+      "cluster": [],
+      "indices": [{
+        "names": ["banking-logs", "banking-incidents", "banking-runbooks"],
+        "privileges": ["read"]
+      }]
+    }
+  }
+}
+'@
+$body | curl.exe --ssl-revoke-best-effort `
+  --cacert "$env:USERPROFILE\banking-aiops-certs\ca.crt" `
+  -u elastic -X POST "https://127.0.0.1:9200/_security/api_key" `
+  -H "Content-Type: application/json" --data-binary "@-"
+```
+
+Store the returned encoded credential securely; Base64 encoding is not encryption. The root `.env` is local development configuration only:
+
+```dotenv
+ELASTICSEARCH_URL=https://127.0.0.1:9200
+ELASTICSEARCH_INGESTION_API_KEY=YOUR_INGESTION_KEY
+ELASTICSEARCH_RETRIEVAL_API_KEY=YOUR_RETRIEVAL_KEY
+ELASTICSEARCH_CA_CERT=C:/Users/YOUR_USER/banking-aiops-certs/ca.crt
+GOOGLE_GENAI_USE_VERTEXAI=TRUE
+GOOGLE_CLOUD_PROJECT=YOUR_PROJECT_ID
+GOOGLE_CLOUD_LOCATION=europe-west9
+EMBEDDING_MODEL=gemini-embedding-001
+EMBEDDING_DIMENSIONS=768
+```
+
+```powershell
+# From repository root
+ git check-ignore .env
+ git ls-files -- .env
+```
+
+The second command must return nothing. Production should use managed secrets and dedicated workload identities. Gateway authorization and database permissions are complementary: the gateway controls access to services, while Elasticsearch limits database operations. A read-only key cannot by itself enforce employee-specific document access.
+
+## 10. Banking data model and ingestion
+
+Three indices were created with strict dynamic mappings, one primary shard and zero replicas for local development. The administrator creates mappings; the ingestion service creates documents only.
+
+| Index | Document identity | Main searchable content |
+|---|---|---|
+| `banking-logs` | `log_id` | `message`, operational error metadata |
+| `banking-incidents` | `incident_id` | `title`, `description`, `root_cause`, `resolution`, `business_impact` |
+| `banking-runbooks` | `runbook_id` | `title`, `description`, `symptoms`, `diagnostic_steps`, `resolution_steps` |
+
+Common keyword metadata includes `application_id`, `environment`, `department`, `classification`. Logs additionally contain timestamp, severity, service, host, error code and trace ID. Incidents contain status, affected services, related document IDs and resolution timing. Runbooks contain risk level, authorized roles, approval status, version, owner, review dates and approval requirements. These attributes support future governance enforcement but do not implement it.
+
+### 10.1 Synthetic data generation
+
+The initial generator creates 100 reproducible synthetic events (random seed 42), across payment, transfer, authentication, core banking, mobile banking and card services. Each event has a unique log ID and trace ID. A separate generator creates one historical payment incident and one synthetic approved runbook. Historical root causes are diagnostic hypotheses, not proof of the current incident's cause. The historical incident intentionally has no direct links to later log events.
+
+### 10.2 Ingestion procedure
+
+Install dependencies in the virtual environment:
+
+```powershell
+python -m pip install "elasticsearch>=9,<10" python-dotenv
+```
+
+The ingestion script reads JSONL files, uses HTTPS with explicit CA verification, and submits bulk `create` operations with deterministic document IDs. The initial version ingested logs; the current version ingests incidents and runbooks only, avoiding reinsertion of the existing logs. Re-running create operations for existing IDs can return HTTP 409 conflicts. The script reports successful and failed documents and exits nonzero on bulk errors.
+
+```powershell
+# From repository root
+python scripts/generate_synthetic_data.py
+python scripts/generate_operational_knowledge.py
+# Current ingestion script targets incidents and runbooks
+python scripts/ingest_data.py
+```
+
+Verified initial log ingestion: **100 successful, 0 failed**. Subsequent BM25 output confirms the presence of `INC-PAY-001` and `RB-PAY-001`. Exact final index counts have not been independently recorded; expected counts are 100 logs, one incident and one runbook.
+
+Verify with administrator authentication at `https://localhost:9200/_cat/indices/banking-*?v` or the individual index `_count` endpoints. The public CA was imported into the Windows current-user trusted root store for browser testing; its private signing key must be protected.
+
+## 11. BM25 keyword retrieval
+
+Elasticsearch's default BM25 similarity ranks text using term frequency, inverse document frequency and document length normalization. The retrieval script uses `multi_match` with `best_fields` and initial field boosts:
+
+| Index | Fields and boosts |
+|---|---|
+| Logs | `message^3` |
+| Incidents | `title^3`, `description^2`, `root_cause^3`, `resolution`, `business_impact` |
+| Runbooks | `title^3`, `description^2`, `symptoms^3`, `diagnostic_steps`, `resolution_steps` |
+
+The boosts are initial engineering choices, not tuned evaluation results. The query `payment database connection pool exhausted` returned:
+
+| Index | Retrieved IDs | BM25 score |
+|---|---|---|
+| Logs | LOG-000020, LOG-000028, LOG-000030 | 30.83923 each |
+| Incidents | INC-PAY-001 | 3.4521852 |
+| Runbooks | RB-PAY-001 | 2.589139 |
+
+All five results were relevant to the test query. Raw scores from different indices are not directly comparable. This is a smoke test, not a statistically meaningful retrieval benchmark.
+
+## 12. Metadata filtering
+
+The initial BM25 test returned both production and staging logs. Structured filtering was added to restrict eligible documents independently of lexical relevance.
+
+```python
+filters = {
+    "application_id": "APP-PAY-001",
+    "environment": "production",
+    "department": "IT Operations",
+    "classification": ["internal", "restricted"],
+}
+```
+
+`build_metadata_filters()` validates supported field names and values, constructing `term` clauses for single values and `terms` clauses for lists. `bm25_search()` combines `multi_match` in `bool.must` with structured conditions in `bool.filter`. `validate_results()` checks returned metadata. The local test requires nonempty results for each index and checks the requested metadata.
+
+Metadata filters improve contextual relevance and support data minimization. The current filters are optional and hardcoded in the local test; they are not authenticated authorization policies. In the future, the trusted MCP backend must derive mandatory filters from verified Keycloak identities and policy decisions, fail closed, and apply them to both lexical and vector retrieval. Runbook-specific authorization and approval rules must also be enforced. The model must not be allowed to override these restrictions.
+
+```powershell
+python scripts/bm25_retrieval.py
+```
+
+The updated filtering code was provided; successful execution output remains unconfirmed. Expected behavior: staging documents excluded, production payment evidence retained, and metadata validation passed.
+
+## 13. Project structure and script responsibilities
+
+```text
+repository/
+├── .env                         # Local secrets; never commit
+├── .gitignore
+├── README.md
+├── requirements.txt
+├── banking_aiops_agent/          # Initial ADK agent
+├── data/
+│   └── synthetic/
+│       ├── banking_logs.jsonl
+│       ├── banking_incidents.jsonl
+│       └── banking_runbooks.jsonl
+├── scripts/
+│   ├── generate_synthetic_data.py
+│   ├── generate_operational_knowledge.py
+│   ├── ingest_data.py
+│   ├── bm25_retrieval.py
+│   └── embedding_service.py      # Prepared; execution unconfirmed
+└── tests/                        # Automated tests planned
+```
+
+| Script | Responsibility | Status |
+|---|---|---|
+| `generate_synthetic_data.py` | Generate reproducible synthetic banking log events | Verified |
+| `generate_operational_knowledge.py` | Generate historical incident and runbook JSONL files | Reported complete; documents retrieved |
+| `ingest_data.py` | Secure bulk create-only ingestion with deterministic IDs and error reporting | Log ingestion verified; incident/runbook presence verified |
+| `bm25_retrieval.py` | Read-only lexical retrieval, field boosting, metadata filter construction and validation | Initial search verified; filtered test pending |
+| `embedding_service.py` | Proposed Vertex AI document/query embedding functions, dimension validation and L2 normalization | Code provided; not confirmed executed |
+| `chunking_service.py` | Future contextual chunk construction and metadata inheritance | Planned; not created |
+
+## 14. Current and target retrieval architecture
+
+```mermaid
+flowchart TD
+    A[Synthetic JSONL generation] --> B[Ingestion script]
+    B -->|Create-only API key| C[(Elasticsearch)]
+    D[Local BM25 retrieval script] -->|Read-only API key + metadata filters| C
+    E[Future Keycloak and API Gateway] -.-> F[Future ADK and Agent Gateway]
+    F -.-> G[Future private MCP and RBAC/ABAC]
+    G -.->|Mandatory filters + read-only key| C
+```
+
+The solid paths represent the local implementation (filtered retrieval test pending). Dashed paths are planned integrations.
+
+## 15. Next development session: chunking before embeddings
+
+Individual log events currently serve as document boundaries. Explicit contextual chunking has not been implemented. The current generator assigns unique trace IDs, so it cannot yet validate trace-based grouping. Preserve raw events and generate correlated synthetic sequences with shared trace IDs. Group related events by trace or bounded time windows, maintaining application, environment, classification and authorization boundaries. Retain original event IDs for evidence traceability. Short incident reports and runbooks can use whole-document embeddings; longer runbooks should be split by meaningful sections.
+
+After chunking, validate Vertex AI connectivity using one synthetic text. The proposed model is `gemini-embedding-001`, with 768 dimensions and separate `RETRIEVAL_DOCUMENT` and `RETRIEVAL_QUERY` task types. Paris-region availability, SDK setup and ADC execution remain unverified. Bulk embeddings, dense vector mappings, vector indexing, RRF hybrid retrieval, re-ranking and evaluation remain pending. Keep ingestion and retrieval privileges separate; design a dedicated restricted embedding-write workflow rather than grant write access to the retrieval key.
